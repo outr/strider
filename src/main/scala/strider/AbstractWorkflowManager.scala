@@ -84,6 +84,13 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
   /** Called when a workflow fails. Override to add custom behavior. */
   protected def onWorkflowFailed(workflow: Workflow): Task[Unit] = Task.unit
 
+  /** Called when a workflow is cancelled, before the cancel waits for a step it has running. An app ends that step's
+    * outside work here (a call it waits on), so the step ends now; a step that fails while its workflow is being
+    * cancelled is recorded as cancelled, neither retried nor continued past. Default no-op. */
+  protected def onCancelRequested(workflowId: Id[Workflow]): Task[Unit] = Task.unit
+
+  private val cancelRequests = java.util.concurrent.ConcurrentHashMap.newKeySet[Id[Workflow]]()
+
   /** Called when a step is about to execute. Override to add custom
     * behavior — Sigil uses this to surface a "step started" Event in
     * the originating conversation. Default no-op. */
@@ -333,14 +340,14 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
         case None =>
           Task.error(UserException(s"Workflow $workflowId not found"))
       }
-    }
+    }.flatTap(wf => Task { if (wf.runningId.isEmpty) cancelRequests.remove(workflowId); () })
   }
 
   /**
    * Cancel a workflow. Unregisters any active triggers and marks the workflow as cancelled.
    */
   def cancel(workflowId: Id[Workflow]): Task[Workflow] = {
-    collection.transaction { txn =>
+    Task { cancelRequests.add(workflowId); () }.flatMap(_ => onCancelRequested(workflowId)).flatMap(_ => collection.transaction { txn =>
       txn.get(workflowId).flatMap {
         case Some(workflow) if !workflow.finished =>
           val unregTask = workflow.waitingStepId.map(sid => unregisterIfTrigger(workflow, sid)).getOrElse(Task.unit)
@@ -361,7 +368,7 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
         case None =>
           Task.error(UserException(s"Workflow $workflowId not found"))
       }
-    }
+    }).guarantee(Task { if (!executing.contains(workflowId)) cancelRequests.remove(workflowId); () })
   }
 
   private enum Selection {
@@ -683,15 +690,16 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
   }
 
   private def executeWorkflow(workflow: Workflow, txn: Transaction[Workflow, WorkflowModel]): Task[Unit] = if (!workflow.finished) {
-    for {
+    (for {
       started <- if (!workflow.started) addHistory(workflow._id, WorkflowActivity.Starting, txn) else Task.pure(workflow)
       wf <- recurseWorkflow(started, txn)
       _ <- addHistory(workflow._id, WorkflowActivity.Completed(true), txn).when(!wf.finished && wf.waitingStepId.isEmpty && wf.pausedStepId.isEmpty)
       final_ <- txn.get(workflow._id).map(_.get)
       _ <- if (final_.finished && final_.status == WorkflowStatus.Success) onWorkflowCompleted(final_)
-           else if (final_.finished && final_.status == WorkflowStatus.Failure) onWorkflowFailed(final_)
+           else if (final_.finished && final_.status == WorkflowStatus.Failure && !final_.history.exists(_.activity == WorkflowActivity.Cancelled))
+             onWorkflowFailed(final_)
            else Task.unit
-    } yield ()
+    } yield ()).guarantee(Task { cancelRequests.remove(workflow._id); () })
   } else {
     logger.warn(s"${workflow.name} submitted to execute, but is already finished")
   }
@@ -941,6 +949,22 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
           ))
         }.flatTap(wf => onStepCompleted(wf, job.id, success = true))
       }.handleError { throwable =>
+        // A step that fails while its workflow is being cancelled ends the workflow as cancelled.
+        def endCancelled(t: Throwable): Task[Workflow] = {
+          p @= Progress(Some(1.0))
+          detachReaction()
+          unregisterPauseRef()
+          val durationMs = System.currentTimeMillis() - startTime
+          modify(workflow._id, txn) { wf =>
+            val result = StepResult(job.id, job.name, StepResultStatus.Failed, durationMs = durationMs, error = Some(t.getMessage),
+              failure = StepFailure.of(t))
+            Task.pure(addStepResult(wf, result).copy(
+              runningId = None,
+              completed = job.id :: wf.completed,
+              history = WorkflowHistory(WorkflowActivity.Completed(false)) :: WorkflowHistory(WorkflowActivity.Cancelled) :: wf.history
+            ))
+          }.flatTap(wf => onStepCompleted(wf, job.id, success = false))
+        }
         throwable match {
           case _: JobPausedException =>
             // StatefulJobContext.checkpoint already persisted pauseCheckpoint +
@@ -956,6 +980,8 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
                 pauseRequested = false
               ))
             }
+          case _ if cancelRequests.contains(workflow._id) =>
+            logger.info(s"Step ${job.name} ended by its workflow's cancellation").flatMap(_ => endCancelled(throwable))
           case _ if attempt < job.retryCount =>
             val delay = job.retryBackoff.delayForAttempt(job.retryDelayMs, attempt)
             logger.warn(s"Step ${job.name} failed (attempt ${attempt + 1}/${job.retryCount}), retrying in ${delay}ms...").flatMap { _ =>
@@ -963,7 +989,8 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
               detachReaction()
               addHistory(workflow._id, WorkflowActivity.StepRetrying(job.id, attempt + 1, job.retryCount), txn).flatMap { wf =>
                 Task.sleep(delay.millis).flatMap { _ =>
-                  runJob(wf, job, txn, attempt + 1)
+                  if (cancelRequests.contains(workflow._id)) endCancelled(throwable)
+                  else runJob(wf, job, txn, attempt + 1)
                 }
               }
             }

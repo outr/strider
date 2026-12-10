@@ -76,6 +76,9 @@ class WorkflowSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers {
     "truncate the resource manager's collection" in {
       db.workflowsResource.transaction(_.truncate.map(_ => succeed))
     }
+    "truncate the cancelling workflows" in {
+      db.workflowsCancelling.transaction(_.truncate.map(_ => succeed))
+    }
     "initialize manager" in {
       WorkflowProgress.attach {
         case Some(p) => progressEvents = p :: progressEvents
@@ -199,6 +202,24 @@ class WorkflowSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers {
         val freeEnded = freeDone.history.collectFirst { case h if h.activity.isInstanceOf[WorkflowActivity.Completed] => h.created }.get
         val diskEnded = diskDone.history.collectFirst { case h if h.activity.isInstanceOf[WorkflowActivity.Completed] => h.created }.get
         freeEnded should be < diskEnded
+      }
+    }
+    "end a cancelled workflow's running step at once, without retrying it, continuing past it or reporting a failure" in {
+      for {
+        _ <- CancellingManager.init()
+        w <- CancellingManager.schedule("CANCEL-MID-STEP", List(CancellableJob(), TimedJob(100.millis)), testSourceId)
+        _ <- awaitRunningStepIn(CancellingManager, w._id, 0)
+        _ <- Task.sleep(200.millis)
+        started = System.currentTimeMillis()
+        _ <- CancellingManager.cancel(w._id)
+        cancelMs = System.currentTimeMillis() - started
+        done <- CancellingManager.waitForFinished(w._id)
+      } yield {
+        cancelMs should be < 3000L
+        done.history.map(_.activity) should contain(WorkflowActivity.Cancelled)
+        CancellableJob.runs.get() should be(1)
+        done.completed should be(List(w.steps.head.id))
+        CancellingManager.failed.get() should be(0)
       }
     }
     "park a workflow paused while it waits for a resource, and run it once unpaused" in {
@@ -1355,6 +1376,7 @@ object db extends LightDB {
 
   val workflowsConcurrent: Collection[Workflow, WorkflowModel.type] = store(WorkflowModel).withName("workflowsConcurrent")()
   val workflowsResource: Collection[Workflow, WorkflowModel.type] = store(WorkflowModel).withName("workflowsResource")()
+  val workflowsCancelling: Collection[Workflow, WorkflowModel.type] = store(WorkflowModel).withName("workflowsCancelling")()
 
   override def directory: Option[Path] = Some(Path.of("db", "workflows"))
   override def upgrades: List[DatabaseUpgrade] = Nil
@@ -1365,7 +1387,7 @@ object WorkflowModel extends AbstractWorkflowModel {
   // We use RW.poly's lazy resolution — SubWorkflow's RW is defined after stepRW but
   // registered as part of the poly which resolves lazily at first use (after init).
   override implicit lazy val stepRW: RW[Step] = RW.poly()(
-    RW.gen[ReverseTextJob], RW.gen[FailingJob], RW.gen[LoopItemFailJob], RW.gen[TimedJob], RW.gen[ConcProbeJob], RW.gen[DiskProbeJob],
+    RW.gen[ReverseTextJob], RW.gen[FailingJob], RW.gen[LoopItemFailJob], RW.gen[TimedJob], RW.gen[ConcProbeJob], RW.gen[DiskProbeJob], RW.gen[CancellableJob],
     RW.gen[RetryableJob], RW.gen[ContinueOnErrorJob], RW.gen[ExponentialBackoffJob], RW.gen[TimeoutJob],
     RW.gen[ThrowInHandleErrorJob], RW.gen[StreamErrorButSucceedsJob], RW.gen[NestedStreamErrorJob],
     RW.gen[TestTrigger], RW.gen[TestCondition], RW.gen[TestApproval], RW.gen[BranchTrigger],
@@ -1400,6 +1422,35 @@ object ResourceManager extends AbstractWorkflowManager[WorkflowParent, WorkflowM
 case class DiskProbeJob(millis: Long, id: Id[Step] = Step.id()) extends Job[Json] {
   override def resources: Set[String] = Set("disk")
   override def execute(workflow: Workflow, pm: ProgressManager): Task[Json] = ConcProbeJob(millis, id).execute(workflow, pm)
+}
+
+/** Ends a cancelled workflow's [[CancellableJob]] as an app ends a step's outside work. */
+object CancellingManager extends AbstractWorkflowManager[WorkflowParent, WorkflowModel.type](db.workflowsCancelling) {
+  val failed = new java.util.concurrent.atomic.AtomicInteger(0)
+  override protected def resolveParent(sourceId: Id[WorkflowParent]): Task[Option[WorkflowParent]] = Task.pure(None)
+  override protected def onCancelRequested(workflowId: Id[Workflow]): Task[Unit] = Task { CancellableJob.cancelled.add(workflowId); () }
+  override protected def onWorkflowFailed(workflow: Workflow): Task[Unit] = Task { failed.incrementAndGet(); () }
+}
+
+/** Waits, as on outside work, until its workflow is cancelled, then fails; it would retry and continue past a failure. */
+case class CancellableJob(id: Id[Step] = Step.id()) extends Job[Json] {
+  override def retryCount: Int = 2
+  override def continueOnError: Boolean = true
+
+  override def execute(workflow: Workflow, pm: ProgressManager): Task[Json] = {
+    CancellableJob.runs.incrementAndGet()
+    val until = System.currentTimeMillis() + 20_000L
+    def waiting: Task[Json] =
+      if (CancellableJob.cancelled.contains(workflow._id)) Task.error(new RuntimeException("ended by its cancellation"))
+      else if (System.currentTimeMillis() > until) Task.pure(Null)
+      else Task.sleep(20.millis).flatMap(_ => waiting)
+    waiting
+  }
+}
+
+object CancellableJob {
+  val runs = new java.util.concurrent.atomic.AtomicInteger(0)
+  val cancelled: java.util.Set[Id[Workflow]] = java.util.concurrent.ConcurrentHashMap.newKeySet[Id[Workflow]]()
 }
 
 object ConcurrentManager extends AbstractWorkflowManager[WorkflowParent, WorkflowModel.type](db.workflowsConcurrent, maxConcurrentWorkflows = 2) {
