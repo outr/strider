@@ -39,7 +39,7 @@ Define workflows as a list of typed steps — jobs, triggers, conditions, approv
 ## Installation
 
 ```scala
-libraryDependencies += "com.outr" %% "strider" % "1.1.6"
+libraryDependencies += "com.outr" %% "strider" % "1.1.7"
 ```
 
 ## Quick Start

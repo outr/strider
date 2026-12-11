@@ -10,7 +10,7 @@ val developerURL: String = "https://matthicks.com"
 name := projectName
 
 ThisBuild / organization := org
-ThisBuild / version := "1.1.7-SNAPSHOT"
+ThisBuild / version := "1.1.7"
 
 ThisBuild / scalaVersion := "3.8.4"
 
@@ -46,11 +46,11 @@ ThisBuild / developers := List(
 )
 
 // Dependency versions
-val spiceVersion = "1.10.3"
+val spiceVersion = "1.10.14"
 
-val lightdbVersion = "4.45.0"
+val lightdbVersion = "4.48.0"
 
-val rapidVersion = "2.9.9"
+val rapidVersion = "2.9.11"
 
 val scalatestVersion = "3.2.20"
 
