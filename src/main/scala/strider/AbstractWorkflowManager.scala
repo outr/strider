@@ -291,7 +291,9 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
                                 payload: Json,
                                 txn: Transaction[Workflow, WorkflowModel]): Task[Unit] = {
     unregisterIfTrigger(workflow, stepId).flatMap { _ =>
-      for {
+      // Once its wait is cleared the workflow looks idle and due until its next step is recorded as running, so it is
+      // marked as executing first: the monitor would otherwise start it a second time.
+      whileExecuting(workflow._id)(for {
         _ <- addHistory(workflow._id, WorkflowActivity.Resumed(stepId, payload), txn)
         wf <- modify(workflow._id, txn) { wf =>
           Task.pure(wf.copy(
@@ -303,8 +305,15 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
         }
         _ = changed @= true
         _ <- executeWorkflow(wf, txn)
-      } yield ()
+      } yield ())
     }
+  }
+
+  /** Runs `task` with the workflow marked as executing, after any run of it that is still ending. */
+  private def whileExecuting(workflowId: Id[Workflow], attempts: Int = 200)(task: => Task[Unit]): Task[Unit] = Task.defer {
+    if (executing.add(workflowId)) task.guarantee(Task { executing.remove(workflowId); () })
+    else if (attempts == 0) task
+    else Task.sleep(25.millis).flatMap(_ => whileExecuting(workflowId, attempts - 1)(task))
   }
 
   private def branchFromTrigger(workflow: Workflow,
@@ -1435,14 +1444,18 @@ abstract class AbstractWorkflowManager[Parent <: WorkflowParent, WorkflowModel <
   }
 
   def modify(workflowId: Id[Workflow], transaction: Transaction[Workflow, WorkflowModel])
-            (f: Workflow => Task[Workflow]): Task[Workflow] = transaction.modify(workflowId) {
-    case Some(workflow) => f(workflow).map { w =>
-      Some(w.copy(modified = Timestamp()))
+            (f: Workflow => Task[Workflow]): Task[Workflow] = collection.lock(workflowId, Task.pure(None)) { _ =>
+    // The store's own modify keeps the record locked until its transaction ends, and a run's transaction stays open for
+    // the whole run: cancel, pause and unpause would wait for it. The lock is held here to the commit instead.
+    transaction.modify(workflowId, establishLock = false) {
+      case Some(workflow) => f(workflow).map { w =>
+        Some(w.copy(modified = Timestamp()))
+      }
+      case None => logger.error(s"Workflow not found $workflowId").map(_ => None)
+    }.flatMap { w =>
+      transaction.commit.map(_ => w)
     }
-    case None => logger.error(s"Workflow not found $workflowId").map(_ => None)
-  }.flatMap { w =>
-    transaction.commit.map(_ => w.get)
-  }
+  }.map(_.get)
 
   def addHistory(workflowId: Id[Workflow],
                  activity: WorkflowActivity,

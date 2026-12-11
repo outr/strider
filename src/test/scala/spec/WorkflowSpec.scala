@@ -38,6 +38,17 @@ class WorkflowSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers {
     case _ => Task.sleep(25.millis).flatMap(_ => awaitRunningStepIn(manager, id, index))
   }
 
+  private def awaitCompletedIn(manager: AbstractWorkflowManager[?, ?], id: Id[Workflow], count: Int, deadline: Long = System.currentTimeMillis() + 10_000L): Task[Workflow] =
+    manager.byId(id).map(_.get).flatMap { w =>
+      if (w.completed.length >= count || System.currentTimeMillis() > deadline) Task.pure(w)
+      else Task.sleep(25.millis).flatMap(_ => awaitCompletedIn(manager, id, count, deadline))
+    }
+
+  private def awaitCondition(condition: => Boolean, deadline: Long = System.currentTimeMillis() + 10_000L): Task[Unit] = Task.defer {
+    if (condition || System.currentTimeMillis() > deadline) Task.unit
+    else Task.sleep(25.millis).flatMap(_ => awaitCondition(condition, deadline))
+  }
+
   private def awaitStatusIn(manager: AbstractWorkflowManager[?, ?], id: Id[Workflow], status: WorkflowStatus): Task[Workflow] = manager.byId(id).flatMap {
     case Some(w) if w.status == status => Task.pure(w)
     case _ => Task.sleep(50.millis).flatMap(_ => awaitStatusIn(manager, id, status))
@@ -78,6 +89,9 @@ class WorkflowSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers {
     }
     "truncate the cancelling workflows" in {
       db.workflowsCancelling.transaction(_.truncate.map(_ => succeed))
+    }
+    "truncate the resuming workflow collection" in {
+      db.workflowsResuming.transaction(_.truncate.map(_ => succeed))
     }
     "initialize manager" in {
       WorkflowProgress.attach {
@@ -209,17 +223,33 @@ class WorkflowSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers {
         _ <- CancellingManager.init()
         w <- CancellingManager.schedule("CANCEL-MID-STEP", List(CancellableJob(), TimedJob(100.millis)), testSourceId)
         _ <- awaitRunningStepIn(CancellingManager, w._id, 0)
-        _ <- Task.sleep(200.millis)
+        _ <- awaitCondition(CancellableJob.runs.get() > 0)
         started = System.currentTimeMillis()
         _ <- CancellingManager.cancel(w._id)
         cancelMs = System.currentTimeMillis() - started
-        done <- CancellingManager.waitForFinished(w._id)
+        // The cancel does not wait for the step, which ends on its own a moment later.
+        done <- awaitCompletedIn(CancellingManager, w._id, 1)
       } yield {
         cancelMs should be < 3000L
         done.history.map(_.activity) should contain(WorkflowActivity.Cancelled)
         CancellableJob.runs.get() should be(1)
         done.completed should be(List(w.steps.head.id))
         CancellingManager.failed.get() should be(0)
+      }
+    }
+    "run a resumed workflow once while the app is slow over a completed step" in {
+      val trigger = TestTrigger()
+      for {
+        _ <- ResumingManager.init()
+        w <- ResumingManager.schedule("RESUMED", List(trigger, CountedJob(), CountedJob()), testSourceId)
+        _ <- awaitStatusIn(ResumingManager, w._id, WorkflowStatus.Waiting)
+        _ <- ResumingManager.resume(w._id, trigger.id, str("go"))
+        done <- ResumingManager.waitForFinished(w._id)
+        _ <- Task.sleep(3.seconds)
+        _ <- ResumingManager.dispose()
+      } yield {
+        done.status should be(WorkflowStatus.Success)
+        CountedJob.runs.get() should be(2)
       }
     }
     "park a workflow paused while it waits for a resource, and run it once unpaused" in {
@@ -1318,7 +1348,7 @@ class WorkflowSpec extends AsyncWordSpec with AsyncTaskSpec with Matchers {
       for {
         w <- WorkflowManager.schedule("HooksFailTest", steps = List(FailingJob()), sourceId = testSourceId)
         finished <- WorkflowManager.waitForFinished(w._id)
-        _ <- Task.sleep(200.millis)
+        _ <- awaitCondition(hookEvents.contains(s"failed:${w._id.value}"))
       } yield {
         finished.status should be(WorkflowStatus.Failure)
         hookEvents should contain(s"failed:${w._id.value}")
@@ -1378,6 +1408,8 @@ object db extends LightDB {
   val workflowsResource: Collection[Workflow, WorkflowModel.type] = store(WorkflowModel).withName("workflowsResource")()
   val workflowsCancelling: Collection[Workflow, WorkflowModel.type] = store(WorkflowModel).withName("workflowsCancelling")()
 
+  val workflowsResuming: Collection[Workflow, WorkflowModel.type] = store(WorkflowModel).withName("workflowsResuming")()
+
   override def directory: Option[Path] = Some(Path.of("db", "workflows"))
   override def upgrades: List[DatabaseUpgrade] = Nil
 }
@@ -1387,7 +1419,7 @@ object WorkflowModel extends AbstractWorkflowModel {
   // We use RW.poly's lazy resolution — SubWorkflow's RW is defined after stepRW but
   // registered as part of the poly which resolves lazily at first use (after init).
   override implicit lazy val stepRW: RW[Step] = RW.poly()(
-    RW.gen[ReverseTextJob], RW.gen[FailingJob], RW.gen[LoopItemFailJob], RW.gen[TimedJob], RW.gen[ConcProbeJob], RW.gen[DiskProbeJob], RW.gen[CancellableJob],
+    RW.gen[ReverseTextJob], RW.gen[FailingJob], RW.gen[LoopItemFailJob], RW.gen[TimedJob], RW.gen[ConcProbeJob], RW.gen[DiskProbeJob], RW.gen[CancellableJob], RW.gen[CountedJob],
     RW.gen[RetryableJob], RW.gen[ContinueOnErrorJob], RW.gen[ExponentialBackoffJob], RW.gen[TimeoutJob],
     RW.gen[ThrowInHandleErrorJob], RW.gen[StreamErrorButSucceedsJob], RW.gen[NestedStreamErrorJob],
     RW.gen[TestTrigger], RW.gen[TestCondition], RW.gen[TestApproval], RW.gen[BranchTrigger],
@@ -1430,6 +1462,23 @@ object CancellingManager extends AbstractWorkflowManager[WorkflowParent, Workflo
   override protected def resolveParent(sourceId: Id[WorkflowParent]): Task[Option[WorkflowParent]] = Task.pure(None)
   override protected def onCancelRequested(workflowId: Id[Workflow]): Task[Unit] = Task { CancellableJob.cancelled.add(workflowId); () }
   override protected def onWorkflowFailed(workflow: Workflow): Task[Unit] = Task { failed.incrementAndGet(); () }
+}
+
+/** Takes a while over each completed step, as an app's slow onStepCompleted does. */
+object ResumingManager extends AbstractWorkflowManager[WorkflowParent, WorkflowModel.type](db.workflowsResuming) {
+  override protected def resolveParent(sourceId: Id[WorkflowParent]): Task[Option[WorkflowParent]] = Task.pure(None)
+  override protected def onStepCompleted(workflow: Workflow, stepId: Id[Step], success: Boolean): Task[Unit] = Task.sleep(2.seconds)
+}
+
+case class CountedJob(id: Id[Step] = Step.id()) extends Job[Json] {
+  override def execute(workflow: Workflow, pm: ProgressManager): Task[Json] = Task {
+    CountedJob.runs.incrementAndGet()
+    Null
+  }
+}
+
+object CountedJob {
+  val runs = new java.util.concurrent.atomic.AtomicInteger(0)
 }
 
 /** Waits, as on outside work, until its workflow is cancelled, then fails; it would retry and continue past a failure. */
