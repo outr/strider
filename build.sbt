@@ -50,7 +50,7 @@ val spiceVersion = "1.10.14"
 
 val lightdbVersion = "4.48.0"
 
-val rapidVersion = "2.9.11"
+val rapidVersion = "2.9.13"
 
 val scalatestVersion = "3.2.20"
 
